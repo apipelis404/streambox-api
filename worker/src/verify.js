@@ -319,8 +319,7 @@ async function checkOne(c, pools, item, checkMs = CHECK_MS, why = []) {
   if (index >= 0) return 1;
   // NetMirror (solo con audio latino) solo si ninguna otra lo confirmó: así no gasta subpeticiones en lo que ya
   // se sabe reproducible (2, o 4-6 la 1.ª vez)
-  // MovieDays (21-11): MP4 latino que la API puede comprobar sola; también solo si nadie más lo confirmó (1 subpetición
-  // a su API cada 12 h por título + 2 del reproductor + 1 byte)
+  // MovieDays (26-12: por Vimeos, como AllCalidad; 1 subpetición a su API cada 12 h por título + 2 a Vimeos)
   const md = off('moviedays') ? 0 : await moviedaysCheck(c, type, id).catch(() => null);
   if (md === 1) return why.push('moviedays: SÍ'), 1;
   if (md === null) why.push('moviedays: no se sabe');

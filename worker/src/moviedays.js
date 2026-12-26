@@ -4,32 +4,28 @@
 // el MP4 (stream.11231data.com) le responden al Worker, y el MP4 sacado por el Worker se ve desde otra conexión (no va
 // atado a la IP). Es la primera fuente gratis que la API puede comprobar sola: sus títulos entran al catálogo (REGLA 2).
 //
-// Flujo: /api/share.php?tmdb=…&type=pelicula|serie[&se&ep]&key=… → `embeds` (nombre, idioma, enlace) → los de CineLink
-// (moviedays.top/<código>) → su página trae un `configId` → /get_video_config.php?id=… → MP4 directo (H.264, se ve en
-// cualquier equipo). Solo LATINO. Vimeus (vimeos.net) no se usa: su video sale del mismo servidor que videoapi.la, que
-// le responde 403 a Cloudflare (no se puede comprobar desde aquí).
+// 26-12 (revisando todas las fuentes: MovieDays no salía en NINGÚN título): su reproductor propio (CineLink,
+// moviedays.top y ahora 11231data.com) pasó a exigir una clave de aplicación y una prueba de que no se bloquean sus
+// anuncios. Eso es una protección y NO se esquiva: ya no se usa. Lo que sirve: la misma lista de su API trae el video en
+// Vimeos (vimeos.net/embed-<código>, latino), el servidor que las apps ya abren (hs=1), y por número de TMDB (sin
+// adivinar por nombre). Como AllCalidad: el Worker no puede probar el m3u8; mira que no esté «procesando» (vimeosReady) y,
+// si en la casa no se ve en ninguna fuente, /dead lo oculta (REGLA 2). Los códigos quedan guardados (REGLA 6).
 //
-// El MP4 lleva un pase que vence (medido el 21-11: ya no servía a los 40 min), así que nunca se guarda en saved_links
-// (`noSave`) y el enlace sacado vale como mucho LINK_MS en memoria.
-//
-// Consumo: la lista de reproductores se guarda MD_LIST_MS por título/episodio (también «no lo tiene»): 1 subpetición a su
-// API cada 12 h por título visto; cada play que llegue a MovieDays: 2 subpeticiones (página + config) y el MP4 se
-// comprueba con 1 byte. En la verificación del catálogo se usa solo si ninguna otra fuente confirmó el título.
+// Consumo: 1 subpetición a su API por título/capítulo cada 12 h (también «no lo tiene») + 2 a Vimeos por código; 0 por
+// play con la lista guardada. En la verificación, solo si ninguna otra fuente confirmó el título.
 import { decrypt, encrypt } from './mifuente.js';
 import { toTmdb } from './nasriplay.js';
-import { lightCheck } from './health.js';
-import { tmdbParts } from './epmap.js';
+import { renumbered, tmdbParts } from './epmap.js';
+import { vimeosReady } from './allcalidad.js';
+import { hosterItem, reportEmbeds } from './hosters.js';
 
 export const MOVIEDAYS_ID = 'moviedays';
 const KEY_KV = 'moviedays:key';
 const FOREVER = 9e15;
 const DAY = 86400000;
 const MD_LIST_MS = 12 * 3600000; // lista de reproductores por título
-const LINK_MS = 8 * 60000; // un MP4 sacado se reusa como mucho 8 min (el pase vence)
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
-const POOL = { id: MOVIEDAYS_ID, name: 'MovieDays', available: true };
-const SRC = { id: MOVIEDAYS_ID, available: true, limit() {}, recovered() {} };
-const CINELINK = /^https:\/\/(?:www\.)?moviedays\.top\/[A-Za-z0-9_-]+$/;
+const VIMEOS = /vimeos\.[a-z]+\/(?:embed-|e\/)([A-Za-z0-9]+)/i;
 
 // ---------- Clave (cifrada en D1, como la cuenta de Nuve+) ----------
 let keyMemo = { at: 0, key: null };
@@ -92,123 +88,51 @@ async function get(url, headers = {}, ms = 6000) {
   return r;
 }
 
-// ---------- Reproductores latinos de CineLink para un título/episodio (guardado 12 h) ----------
+// ---------- Códigos de Vimeos latinos de un título/episodio (guardado 12 h) ----------
 let restUntil = 0; // MovieDays avisó límite (429): descansa 15 min en esta instancia
-async function embedsOf(c, type, tmdb, season, episode) {
-  const key = await apiKey(c);
-  if (!key) return [];
-  if (Date.now() < restUntil) {
-    const cached = await c.cache.get(`md:emb:${type}:${tmdb}${type === 'series' ? `:${season}:${episode}` : ''}`).catch(() => null);
-    return cached?.value?.embeds || [];
-  }
-  const ck = `md:emb:${type}:${tmdb}${type === 'series' ? `:${season}:${episode}` : ''}`;
+async function codesOf(c, type, id) {
+  // Numeración de TMDB (epmap.js); en un capítulo renumerado sus videos de Vimeos son de otro capítulo: no se ofrece
+  const parts = await tmdbParts(c, type, id);
+  if (!parts || (type === 'series' && (await renumbered(c, id)))) return [];
+  const [titleId, season, episode] = parts;
+  const [tmdb, key] = await Promise.all([toTmdb(c, type, titleId), apiKey(c)]);
+  if (!tmdb || !key) return [];
+  const ck = `md:vm:${type}:${tmdb}${type === 'series' ? `:${season}:${episode}` : ''}`;
+  if (Date.now() < restUntil) return (await c.cache.get(ck).catch(() => null))?.value?.codes || [];
   const v = await c.cache.swr(ck, MD_LIST_MS, async () => {
     const r = await get(shareUrl(key, type, tmdb, season, episode), { Accept: 'application/json' }).catch((err) => { lastError = String(err?.message || err).slice(0, 160); throw err; });
     lastError = r.ok || r.status === 404 ? null : `MovieDays HTTP ${r.status}`;
     if (r.status === 429) { restUntil = Date.now() + 15 * 60000; throw new Error('MovieDays HTTP 429 (límite)'); }
     if (r.status === 401 || r.status === 403) throw new Error(`MovieDays HTTP ${r.status} (clave)`);
-    if (r.status === 404) return { embeds: [] };
+    if (r.status === 404) return { codes: [] };
     if (!r.ok) throw new Error(`MovieDays HTTP ${r.status}`);
-    const d = await r.json();
-    const embeds = (d.embeds || [])
-      .filter((e) => /latino/i.test(e.lang || '') && CINELINK.test(e.embed_url || ''))
-      .slice(0, 4)
-      .map((e) => ({ url: e.embed_url, name: e.name || 'CineLink', quality: e.quality || '' }));
-    return { embeds };
+    const all = [...new Set(((await r.json()).embeds || []).filter((e) => /latino/i.test(e.lang || ''))
+      .map((e) => VIMEOS.exec(e.embed_url || '')?.[1]).filter(Boolean))].slice(0, 2);
+    const state = await Promise.all(all.map((code) => vimeosReady(code)));
+    return { codes: all.filter((_, i) => state[i] !== false) }; // false = «procesando»
   }, 2 * DAY);
-  return v?.embeds || [];
+  return v?.codes || [];
 }
 
-// ---------- El MP4 de un reproductor de CineLink (página → configId → config) ----------
-const links = new Map(); // enlace del reproductor → { at, file }
-async function mp4Of(embedUrl) {
-  const hit = links.get(embedUrl);
-  if (hit && Date.now() - hit.at < LINK_MS) return hit.file;
-  const page = await get(embedUrl);
-  if (!page.ok) throw new Error(`CineLink HTTP ${page.status}`);
-  const id = /const configId = "([0-9a-f]{16,64})"/.exec(await page.text())?.[1];
-  if (!id) return null;
-  const base = new URL(embedUrl).origin;
-  const cfg = await get(`${base}/get_video_config.php?id=${id}&r=${Date.now()}`, { Referer: embedUrl, Accept: 'application/json' });
-  if (!cfg.ok) throw new Error(`CineLink config HTTP ${cfg.status}`);
-  const file = (await cfg.json().catch(() => null))?.sources?.find((s) => /^https:\/\//.test(s.file || ''))?.file || null;
-  if (file) {
-    links.set(embedUrl, { at: Date.now(), file });
-    if (links.size > 300) links.delete(links.keys().next().value);
-  }
-  return file;
+// ---------- Play (streams.js). Solo las apps que saben abrir Vimeos (hs=1), como AllCalidad ----------
+export async function moviedaysCandidates(c, type, id, { priority, hs }) {
+  if (!c.cfg.moviedaysEnabled || !hs) return [];
+  if (type === 'series' && id.split(':').length < 3) return [];
+  const codes = await codesOf(c, type, id).catch(() => []);
+  if (!codes.length) return [];
+  c.ctx.waitUntil(reportEmbeds(c, type, id, { found: codes.map((code) => ({ h: 'vimeos', c: code })) }).catch(() => {}));
+  return codes.map((code) => hosterItem('vimeos', code, priority, 'MovieDays')).filter(Boolean)
+    .map((it) => ({ ...it, pool: { ...it.pool, id: MOVIEDAYS_ID }, accountId: MOVIEDAYS_ID, src: { ...it.src, id: MOVIEDAYS_ID } }));
 }
 
-// ---------- Play (streams.js) ----------
-export async function moviedaysCandidates(c, type, id, { priority }) {
-  if (!c.cfg.moviedaysEnabled) return [];
-  // 12-12: numeración de TMDB (epmap.js); sin equivalente seguro, no se ofrece (entregaría otro capítulo)
-  const parts = await tmdbParts(c, type, id);
-  if (!parts) return [];
-  const [titleId, season, episode] = parts;
-  const tmdb = await toTmdb(c, type, titleId).catch(() => null);
-  if (!tmdb) return [];
-  const embeds = await embedsOf(c, type, tmdb, season, episode).catch(() => []);
-  const out = await Promise.all(embeds.slice(0, 2).map(async (e) => {
-    const file = await mp4Of(e.url).catch(() => null);
-    if (!file) return null;
-    return {
-      stream: { url: file, name: `MovieDays · ${e.name}`, title: e.quality },
-      info: { quality: /4k|2160/i.test(e.quality) ? 2160 : /720/.test(e.quality) ? 720 : 1080, codec: 'H264', hdr: 'SDR', languages: ['es'] },
-      accountId: MOVIEDAYS_ID,
-      src: SRC,
-      pool: POOL,
-      priority,
-      noSave: true, // el pase del MP4 vence: nunca a saved_links
-    };
-  }));
-  return out.filter(Boolean);
-}
-
-// ---------- Play para la app 1.9.272+ (md=1): solo los reproductores; el MP4 lo saca el teléfono en la carrera ----------
-// 22-11 (reportes de tiempos: el play esperaba hasta 1,5 s a que el Worker sacara el MP4 de MovieDays en cada pedido).
-// La lista de reproductores está guardada 12 h (milisegundos); la página y su config (2 pedidos chicos, sin cuenta y el
-// MP4 no va atado a la IP) las pide la app a la vez que las demás fuentes. 0 subpeticiones al reproductor por play
-export async function moviedaysDevice(c, type, id, { priority }) {
-  if (!c.cfg.moviedaysEnabled) return [];
-  // 12-12: numeración de TMDB (epmap.js); sin equivalente seguro, no se ofrece (entregaría otro capítulo)
-  const parts = await tmdbParts(c, type, id);
-  if (!parts) return [];
-  const [titleId, season, episode] = parts;
-  const tmdb = await toTmdb(c, type, titleId).catch(() => null);
-  if (!tmdb) return [];
-  const embeds = await embedsOf(c, type, tmdb, season, episode).catch(() => []);
-  if (!embeds.length) return [];
-  const e = embeds[0];
-  return [{
-    stream: { url: e.url, name: `MovieDays · ${e.name}`, title: e.quality },
-    info: { quality: /4k|2160/i.test(e.quality) ? 2160 : /720/.test(e.quality) ? 720 : 1080, codec: 'H264', hdr: 'SDR', languages: ['es'] },
-    accountId: MOVIEDAYS_ID,
-    src: SRC,
-    pool: POOL,
-    priority,
-    noSave: true,
-    mdExtract: { embeds: embeds.slice(0, 2).map((x) => x.url) },
-    check: { ok: true, checkedAt: Date.now(), finalUrl: e.url, contentType: 'video/mp4' },
-  }];
-}
-
-// ---------- Verificación del catálogo (verify.js): 1 = da video, 0 = no lo tiene, null = no se supo ----------
+// ---------- Verificación del catálogo (verify.js): 1 = lo tiene en latino, 0 = no, null = no se supo ----------
 export async function moviedaysCheck(c, type, id) {
   if (!c.cfg.moviedaysEnabled || !(await apiKey(c))) return 0;
-  const streamId = type === 'series' ? `${id}:1:1` : id;
-  let list;
   try {
-    list = await moviedaysCandidates(c, type, streamId, { priority: 0 });
+    return (await codesOf(c, type, type === 'series' ? `${id}:1:1` : id)).length ? 1 : 0;
   } catch {
     return null;
   }
-  for (const s of list) {
-    const check = await lightCheck(c, s.stream).catch(() => ({ ok: false, error: true }));
-    if (check.ok) return 1;
-    if (check.error) return null;
-  }
-  return 0;
 }
 
 // ---------- /v1/status ----------
@@ -217,7 +141,7 @@ export async function moviedaysStatus(c) {
   const key = on ? await apiKey(c) : null;
   return {
     id: MOVIEDAYS_ID,
-    name: 'MovieDays (CineLink, MP4 latino; la API lo comprueba sola)',
+    name: 'MovieDays (buscador por TMDB: latino Full HD por Vimeos; lo saca la app)',
     available: on && Boolean(key),
     accounts: [{
       account: 'MovieDays (clave del usuario)',

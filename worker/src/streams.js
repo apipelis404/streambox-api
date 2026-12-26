@@ -11,7 +11,7 @@ import { GNULA_ID, gnulaCandidate } from './gnula.js';
 import { CINECALIDAD_ID, cinecalidadCandidate } from './cinecalidad.js';
 import { hosterCandidates, needsNewer } from './hosters.js';
 import { LAMOVIE_ID, lamovieCandidate } from './lamovie.js';
-import { MOVIEDAYS_ID, moviedaysCandidates, moviedaysDevice } from './moviedays.js';
+import { MOVIEDAYS_ID, moviedaysCandidates } from './moviedays.js';
 import { MUBIPLEX_ID, mubiplexCandidates } from './mubiplex.js';
 import { ARCHIVE_ID, archiveCandidates, archivePlaceholder } from './archive.js';
 import { FUEGOCINE_ID, fuegocineCandidates } from './fuegocine.js';
@@ -577,14 +577,9 @@ export async function autoPlay(c, type, id, { codecs, maxq, kbps, uhd, web, ext,
   for (let round = 0; round < rounds; round++) {
     if (round > 0 && !pools.some((p) => p.available)) break;
     const before = free();
-    // MovieDays (moviedays.js, 21-11): MP4 latino de CineLink, comprobable desde aquí. A la vez que lo demás, tope 1,5 s (no hace esperar al play)
-    // 22-11: con la app 1.9.272+ (md=1) solo los reproductores (guardados 12 h): el MP4 lo saca el teléfono en la carrera
-    // y el play ya no espera hasta 1,5 s. La primera vez de un título (sin lista guardada) se espera como mucho 0,5 s;
-    // si no alcanzó, termina de fondo y queda para el próximo
-    const mdPromise = round === 0 && !disabled?.has(MOVIEDAYS_ID)
-      ? (app && md
-        ? capWait(MOVIEDAYS_ID, moviedaysDevice(c, type, id, { priority: pools.length }).catch(() => []), 500)
-        : Promise.race([moviedaysCandidates(c, type, id, { priority: pools.length }).catch(() => []), new Promise((r) => setTimeout(() => r([]), 1500))]))
+    // MovieDays (moviedays.js): latino por Vimeos (26-12; antes el MP4 de CineLink). A la vez que lo demás, con tope
+    const mdPromise = round === 0 && hs && !disabled?.has(MOVIEDAYS_ID)
+      ? capWait(MOVIEDAYS_ID, moviedaysCandidates(c, type, id, { priority: pools.length, hs }).catch(() => []), optMs(1500))
       : null;
     // Mubiplex (mubiplex.js, 02-12): MP4 directo, solo películas, baja prioridad. A la vez que lo demás; como mucho 1,2 s
     // (lo que no alcance termina de fondo y queda guardado para el próximo play)
@@ -678,8 +673,7 @@ export async function autoPlay(c, type, id, { codecs, maxq, kbps, uhd, web, ext,
     // Mi fuente (mifuente.js): videos propios en buckets R2/B2. Sin buckets, ni una lectura
     const mine = minePromise ? await minePromise : [];
     await attachChecks(c, mine);
-    const mdItems = mdPromise ? await timed('moviedays', mdPromise) : [];
-    await attachChecks(c, mdItems);
+    let mdItems = mdPromise ? await timed('moviedays', mdPromise) : [];
     const mbItems = mbPromise ? await timed('mubiplex', mbPromise) : [];
     const fcItems = fcPromise ? await timed('fuegocine', fcPromise) : [];
     await attachChecks(c, fcItems);
@@ -717,6 +711,8 @@ export async function autoPlay(c, type, id, { codecs, maxq, kbps, uhd, web, ext,
       && !lmOnline.some((l) => l.stream.url === s.stream.url) && !acItems.some((a) => a.stream.url === s.stream.url)
       && !camItems.some((a) => a.stream.url === s.stream.url) && !plsItems.some((a) => a.stream.url === s.stream.url)
       && !e69Items.some((a) => a.stream.url === s.stream.url));
+    // El mismo Vimeos que ya trae otra fuente no se repite con el nombre MovieDays
+    mdItems = mdItems.filter((s) => ![...lmOnline, ...acItems, ...camItems, ...hsItems].some((l) => l.stream.url === s.stream.url));
     lmItems = lmItems.filter((s) => !s.hsExtract || (s.lmSub && !disabled?.has(s.pool.id)));
     // Peerflix (peerflix.js): torrents latinos que reproduce la app (pf=1). La lista la pide la API (21-11); con lo que
     // haya llegado hasta aquí, sin hacer esperar al play (25-12)
