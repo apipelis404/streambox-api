@@ -60,7 +60,7 @@ export async function moviedaysAdmin(c, body) {
     return { status: 200, body: { ok: true, saved: false } };
   }
   // { action: "status", check: true, type, tmdb[, season, episode] }: qué responde su API para ese título, sin guardar nada
-  // y sin mostrar la clave ni los enlaces (26-12: sus errores no se veían en ninguna parte). 1 subpetición
+  // y sin mostrar la clave (26-12: sus errores no se veían en ninguna parte). 1 subpetición
   if (action === 'status') {
     const key = await apiKey(c);
     const out = { ok: true, saved: Boolean(key), lastError };
@@ -70,7 +70,7 @@ export async function moviedaysAdmin(c, body) {
       const d = await r.json().catch(() => null);
       out.http = r.status;
       out.error = d?.error ? String(d.error).slice(0, 160) : null;
-      out.embeds = (d?.embeds || []).slice(0, 20).map((e) => ({ lang: e.lang || null, name: e.name || null, quality: e.quality || null, host: /^https?:\/\/([^/]+)/.exec(e.embed_url || '')?.[1] || null }));
+      out.embeds = (d?.embeds || []).slice(0, 20).map((e) => ({ lang: e.lang || null, name: e.name || null, quality: e.quality || null, url: String(e.embed_url || '').split(key).join('(clave)').slice(0, 200) }));
     } catch (err) {
       out.error = String(err?.message || err).slice(0, 160);
     }
