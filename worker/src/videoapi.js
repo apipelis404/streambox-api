@@ -6,8 +6,9 @@
 //     (extension/) o la app (Videoapi.kt). Su CDN responde 403 a Cloudflare: el Worker no verifica el video.
 // Nunca gasta reproducciones de ninguna cuenta.
 
-import { latinTrailer, tmdbGet } from './catalog.js';
+import { addTitles, latinTrailer, tmdbGet, tmdbTry } from './catalog.js';
 import { tmdbEpisode } from './epmap.js';
+import { trust } from './verify.js';
 
 // 22-11 (el usuario: «Eres mi sangre no reproduce, ¿entonces por qué aparece?»): videoapi.la se cayó (su servidor de
 // reproductores, videoapp.zip, no contestaba y su catálogo daba 502) y sus filas se seguían mostrando desde lo guardado,
@@ -137,6 +138,87 @@ export function videoapiCatalogs(c) {
   return Object.entries(KINDS).map(([kind, k]) => ({ id: `videoapi~${kind}`, type: k.type, title: `${k.title} (videoapi.la)` }));
 }
 
+// 26-12 («revisa videoapi.la»): 1 de cada 5 títulos de la muestra («Megalodón», «Aliados»…) salía con el id propio
+// (va-movie-…) aunque TMDB sí tiene su IMDb: al pedir 24 a la vez una parte fallaba en silencio (tmdbTry, catalog.js). Así
+// salía duplicado y solo con videoapi.la, sin las demás fuentes. Ahora el IMDb de cada número de TMDB se recuerda para
+// siempre (sin IMDb, 30 días) y solo se pregunta por los que faltan; una falla no se guarda.
+// Consumo: 1 consulta a D1 por página + 1 escritura de una vez por los nuevos (cada título, una vez en la vida); a cambio,
+// casi todas las búsquedas dejan de pedirle 24 fichas por página a TMDB
+const idKey = (type, tmdb) => `vaimdb:${type === 'movie' ? 'movie' : 'tv'}:${tmdb}`;
+async function imdbOfMany(c, type, kind, tmdbs, drop = true) {
+  const out = new Map();
+  const uniq = [...new Set(tmdbs.map(String))];
+  if (!uniq.length) return out;
+  const saved = await c.cache.getMany(uniq.map((t) => idKey(type, t))).catch(() => new Map());
+  const save = [];
+  await Promise.all(uniq.map(async (t) => {
+    const hit = saved.get(idKey(type, t));
+    if (hit) return out.set(t, hit.value);
+    const r = await tmdbTry(c, `/${type === 'movie' ? 'movie' : 'tv'}/${t}/external_ids`, {});
+    if (!r.ok && r.status !== 404) return; // no se supo
+    const imdb = /^tt\d+$/.test(r.data?.imdb_id || '') ? r.data.imdb_id : '';
+    const v = { imdb, ...(r.status === 404 ? { gone: 1 } : {}) };
+    out.set(t, { ...v, fresh: true });
+    save.push([idKey(type, t), JSON.stringify(v), imdb ? 3650 : 30]);
+  }));
+  if (save.length) {
+    const now = Date.now();
+    await c.db.prepare(`INSERT OR REPLACE INTO kv (key, value, fresh, expires) VALUES ${save.map(() => '(?, ?, ?, ?)').join(',')}`)
+      .bind(...save.flatMap(([k, v, d]) => [k, v, now + d * 86400000, now + d * 86400000])).run().catch(() => {});
+    // El duplicado con id propio que quedó en el catálogo se va (lo del usuario —Mi fuente, sus cambios— se respeta)
+    const dup = [...out].filter(([, v]) => v.fresh && v.imdb).map(([t]) => vaId(kind, t));
+    if (drop && dup.length) await dropOwnIds(c, type, dup).catch(() => {});
+  }
+  return out;
+}
+async function dropOwnIds(c, type, ids) {
+  const marks = ids.map(() => '?').join(',');
+  const { results } = await c.db.prepare(`SELECT id FROM titles WHERE type = ? AND id IN (${marks})`).bind(type, ...ids).all();
+  const have = (results || []).map((x) => x.id);
+  if (!have.length) return 0;
+  const m2 = have.map(() => '?').join(',');
+  const [mine, edits] = await c.db.batch([
+    c.db.prepare('SELECT DISTINCT title_key FROM my_videos'),
+    c.db.prepare(`SELECT id FROM title_edits WHERE id IN (${m2})`).bind(...have),
+  ]);
+  const keep = new Set([...(edits.results || []).map((x) => x.id), ...(mine.results || []).map((x) => /va-[a-z]+-\d+/.exec(x.title_key)?.[0]).filter(Boolean)]);
+  const del = have.filter((id) => !keep.has(id));
+  if (del.length) await c.db.prepare(`DELETE FROM titles WHERE type = ? AND id IN (${del.map(() => '?').join(',')})`).bind(type, ...del).run();
+  return del.length;
+}
+
+// Cron: los títulos con id propio que ya estaban en el catálogo, de a 10 por vuelta hasta revisarlos todos UNA vez
+const FIX_KEY = 'vaimdb:fix1';
+export async function videoapiFixDue(c) {
+  if (!c.cfg.videoapiEnabled || !c.cfg.tmdbKey) return false;
+  return !(await c.cache.get(FIX_KEY).catch(() => null))?.value?.done;
+}
+async function fixOwnIds(c) {
+  const st = (await c.cache.get(FIX_KEY).catch(() => null))?.value || { type: 'movie', at: 'va-', seen: 0, dropped: 0 };
+  if (st.done) return st;
+  const { results } = await c.db.prepare("SELECT id, title, year, poster FROM titles WHERE type = ? AND id > ? AND id < 'va.' ORDER BY id LIMIT 10").bind(st.type, st.at).all();
+  const byKind = {};
+  for (const x of results || []) { const m = VA_ID.exec(x.id); if (m) (byKind[m[1]] ||= []).push({ ...x, tmdb: m[2] }); }
+  for (const [kind, list] of Object.entries(byKind)) {
+    const ids = await imdbOfMany(c, st.type, kind, list.map((x) => x.tmdb), false);
+    const known = list.filter((x) => ids.get(x.tmdb)?.imdb);
+    // Primero entra el de verdad (de confianza, como todo videoapi.la) y después se va el duplicado
+    if (known.length) {
+      const real = known.map((x) => ({ type: st.type, id: ids.get(x.tmdb).imdb, title: x.title, year: x.year, poster: x.poster }));
+      await addTitles(c, real);
+      await trust(c, real);
+      if (kind !== 'movie' && kind !== 'tv') for (const x of known) await c.cache.set(mapKey(st.type, ids.get(x.tmdb).imdb), { tmdb: Number(x.tmdb), kind }, TMDB_MAP_MS).catch(() => {});
+      st.dropped += await dropOwnIds(c, st.type, known.map((x) => x.id));
+    }
+  }
+  st.seen += results?.length || 0;
+  if (results?.length === 10) st.at = results[9].id;
+  else if (st.type === 'movie') { st.type = 'series'; st.at = 'va-'; }
+  else st.done = true;
+  await c.cache.set(FIX_KEY, st, 3650 * 86400000);
+  return st;
+}
+
 // Una página de videoapi.la con ids de IMDb. limit: cuántos se pasan a IMDb (en la búsqueda, pocos)
 async function fetchKind(c, kind, { page = 1, search = '', limit = 24, timeoutMs = 8000 } = {}) {
   const url = `${CATALOG_URL}?type=${kind}&page=${page}&order=recent${search ? `&search=${encodeURIComponent(search)}` : ''}`;
@@ -144,26 +226,25 @@ async function fetchKind(c, kind, { page = 1, search = '', limit = 24, timeoutMs
   if (!res.ok) throw new Error(`videoapi.la HTTP ${res.status}`);
   const data = await res.json();
   const { type } = KINDS[kind];
-  const items = (
-    await Promise.all(
-      (data.items || []).filter((i) => i.tmdb && i.title).slice(0, limit).map(async (i) => {
-        const ids = await tmdbGet(c, `/${type === 'movie' ? 'movie' : 'tv'}/${i.tmdb}/external_ids`, {});
-        const imdb = /^tt\d+$/.test(ids?.imdb_id || '') ? ids.imdb_id : null;
-        // Con IMDb se junta con las demás fuentes; sin IMDb, id propio (ficha desde TMDB y videoapi.la)
-        if (!imdb) {
-          const item = { type, id: vaId(kind, i.tmdb), title: i.title, year: i.year || null, poster: poster(i.poster_url) };
-          // 10-12 (el usuario: «Avengers Endgame: Encore» daba «No encontré la ficha»): TMDB borró algunos títulos que
-          // videoapi.la sigue ofreciendo; sin TMDB (ids = null) no hay de dónde armar la ficha. Se guarda lo que trae
-          // videoapi.la (nombre, año, póster) para armarla. Solo esos títulos (raros): 1 lectura y 0–1 escritura
-          if (!ids) await rememberBasic(c, item).catch(() => {});
-          return item;
-        }
-        // Anime, novelas y WWE no van por /e/movie/ ni /e/tv/: su ruta queda guardada para el play
-        if (kind !== 'movie' && kind !== 'tv') await c.cache.set(mapKey(type, imdb), { tmdb: i.tmdb, kind }, TMDB_MAP_MS).catch(() => {});
-        return { type, id: imdb, title: i.title, year: i.year || null, poster: poster(i.poster_url) };
-      }),
-    )
-  ).filter(Boolean);
+  const list = (data.items || []).filter((i) => i.tmdb && i.title).slice(0, limit);
+  const ids = await imdbOfMany(c, type, kind, list.map((i) => i.tmdb));
+  const items = await Promise.all(
+    list.map(async (i) => {
+      const got = ids.get(String(i.tmdb));
+      // Con IMDb se junta con las demás fuentes; sin IMDb, id propio (ficha desde TMDB y videoapi.la)
+      if (!got?.imdb) {
+        const item = { type, id: vaId(kind, i.tmdb), title: i.title, year: i.year || null, poster: poster(i.poster_url) };
+        // 10-12 (el usuario: «Avengers Endgame: Encore» daba «No encontré la ficha»): TMDB borró algunos títulos que
+        // videoapi.la sigue ofreciendo (404): no hay de dónde armar la ficha. Se guarda lo que trae videoapi.la (nombre,
+        // año, póster) para armarla. Solo esos títulos (raros): 1 lectura y 0–1 escritura
+        if (got?.gone) await rememberBasic(c, item).catch(() => {});
+        return item;
+      }
+      // Anime, novelas y WWE no van por /e/movie/ ni /e/tv/: su ruta queda guardada para el play
+      if (got.fresh && kind !== 'movie' && kind !== 'tv') await c.cache.set(mapKey(type, got.imdb), { tmdb: i.tmdb, kind }, TMDB_MAP_MS).catch(() => {});
+      return { type, id: got.imdb, title: i.title, year: i.year || null, poster: poster(i.poster_url) };
+    }),
+  );
   return { items, hasMore: Boolean(data.pagination?.has_next), pages: Number(data.pagination?.total_pages) || 1 };
 }
 
@@ -186,6 +267,7 @@ async function viaSelf(c, body, local) {
 // La llamada interna (index.js): hace el trabajo con el cupo de esta invocación
 export async function videoapiInternal(c, body) {
   if (body.op === 'page') return fetchKind(c, body.kind, { page: body.page, search: body.search || '' });
+  if (body.op === 'fix') return fixOwnIds(c);
   if (body.op === 'search') return searchKinds(c, body.text, body.types, body);
   throw new Error('op desconocida');
 }

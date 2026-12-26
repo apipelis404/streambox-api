@@ -30,7 +30,8 @@ export async function toTmdb(c, type, titleId) {
   return c.cache.swr(`nasriplay:tmdb:${type}:${titleId}`, 30 * DAY, async () => {
     const field = type === 'series' ? 'tv_results' : 'movie_results';
     const d = await tmdbGet(c, `/find/${titleId}`, { external_source: 'imdb_id' });
-    return d?.[field]?.[0]?.id ? String(d[field][0].id) : null;
+    if (!d) throw new Error('TMDB no respondió'); // no se guarda como «no está» (26-12)
+    return d[field]?.[0]?.id ? String(d[field][0].id) : null;
   }, 60 * DAY);
 }
 

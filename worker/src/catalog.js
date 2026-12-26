@@ -343,15 +343,39 @@ const GENERIC_EPISODE = /^(episodio|episode|cap[ií]tulo)\s*\d+$/i; // TMDB sin 
 // Imagen de un capítulo en Cinemeta: la dirección trae la temporada y el capítulo de TMDB (epmap.js)
 const THUMB_TMDB = /episodes\.metahub\.space\/tt\d+\/(\d+)\/(\d+)\//;
 
-export async function tmdbGet(c, path, params) {
+// 26-12 (revisando NetMirror y videoapi.la): al pedir muchos juntos (12 títulos de una búsqueda, 24 de una página) una
+// parte fallaba EN SILENCIO: un Worker solo abre 6 conexiones a la vez, las demás esperan y el reloj de 6 s ya estaba
+// corriendo. Ahora van de a TMDB_SLOTS por petición (el reloj parte al salir de verdad) y, si falla por la red, se
+// repite 1 vez. tmdbTry dice además si falló o si de verdad no existe (status 404): lo que falló NO se guarda como «no
+// está». La fila es por petición (c): en Workers una petición no puede esperar por otra
+const TMDB_SLOTS = 5;
+const tmdbQueues = new WeakMap();
+export async function tmdbTry(c, path, params) {
+  let q = tmdbQueues.get(c);
+  if (!q) tmdbQueues.set(c, (q = { busy: 0, wait: [] }));
+  if (q.busy >= TMDB_SLOTS) await new Promise((go) => q.wait.push(go)); // el lugar se hereda del que termina
+  else q.busy++;
   const url = new URL(c.cfg.tmdbUrl + path);
   for (const [k, v] of Object.entries({ ...params, api_key: c.cfg.tmdbKey })) url.searchParams.set(k, v);
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
-    return res.ok ? await res.json() : null;
-  } catch {
-    return null;
+    for (let k = 0; ; k++) {
+      let status = 0;
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(k ? 5000 : 4000) });
+        status = res.status;
+        if (res.ok) return { ok: true, status, data: await res.json() };
+        res.body?.cancel?.().catch?.(() => {});
+      } catch { /* red o tiempo: status 0 */ }
+      if (k || (status && status !== 429 && status < 500)) return { ok: false, status, data: null };
+      await new Promise((go) => setTimeout(go, status === 429 ? 1000 : 150));
+    }
+  } finally {
+    const next = q.wait.shift();
+    if (next) next(); else q.busy--;
   }
+}
+export async function tmdbGet(c, path, params) {
+  return (await tmdbTry(c, path, params)).data;
 }
 
 // Título, sinopsis y géneros en latino por el id de IMDb (1 subpetición).

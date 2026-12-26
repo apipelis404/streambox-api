@@ -20,7 +20,7 @@
 // Consumo: por título, la 1.ª vez 1 búsqueda + 1 player (+ 1 episodes en series), todo guardado (kv allcal:*). 1–2
 // lecturas de kv por play; el video NO pasa por el Worker (lo abre la app). Se apaga con «allcalidad» en FUENTES_APAGADAS.
 import { tmdbInfo } from './gnula.js';
-import { tmdbGet, addTitles } from './catalog.js';
+import { tmdbTry, addTitles } from './catalog.js';
 import { hosterItem, reportEmbeds } from './hosters.js';
 import { renumbered, tmdbEpisodeId } from './epmap.js';
 
@@ -258,6 +258,7 @@ async function allcalidadCodes(c, type, id) {
 const CAT_KEY = 'allcal:cat';
 const REFRESH = DAY;
 const PTS = ['movies', 'tvshows', 'animes'];
+const NOID_FROM = 1798316811954 + 30 * DAY;
 const TMDB_KIND = { movies: 'movie', tvshows: 'tv', animes: 'tv' };
 
 async function listingPage(c, pt, page) {
@@ -271,7 +272,13 @@ async function resolveImdb(c, pt, post) {
   if (!slug) return null;
   const k = `allcal:s:${slug}`;
   const saved = await c.cache.get(k).catch(() => null);
-  if (saved) return saved.value?.imdb ? saved.value : null;
+  // 26-12: un «sin IMDb» de antes podía ser una falla de TMDB (se guardaba 30 días): se vuelve a preguntar una vez
+  if (saved && (saved.value?.imdb || saved.fresh > NOID_FROM)) return saved.value?.imdb ? saved.value : null;
+  const tmdb = async (path, params) => {
+    const x = await tmdbTry(c, path, params);
+    if (!x.ok && x.status !== 404) throw new Error(`TMDB HTTP ${x.status}`); // no se guarda como «no está»
+    return x.data;
+  };
   const kind = TMDB_KIND[pt];
   const title = post.title || '';
   const original = post.original_title || '';
@@ -279,13 +286,13 @@ async function resolveImdb(c, pt, post) {
   const want = [original, title].map(norm).filter(Boolean);
   let found = null;
   for (const q of [...new Set([original, title].filter(Boolean))].slice(0, 2)) {
-    const d = await tmdbGet(c, `/search/${kind}`, { query: q, ...(year ? { year } : {}), language: 'es-MX' }).catch(() => null);
+    const d = await tmdb(`/search/${kind}`, { query: q, ...(year ? { year } : {}), language: 'es-MX' });
     for (const r of (d?.results || []).slice(0, 5)) {
       const names = [r.title, r.name, r.original_title, r.original_name].map(norm).filter(Boolean);
       const ry = Number(String(r.release_date || r.first_air_date || '').slice(0, 4)) || null;
       if (!names.some((n) => want.includes(n))) continue;
       if (year && ry && Math.abs(ry - year) > 1) continue;
-      const ext = await tmdbGet(c, `/${kind}/${r.id}/external_ids`, {}).catch(() => null);
+      const ext = await tmdb(`/${kind}/${r.id}/external_ids`, {});
       const imdb = ext?.imdb_id || '';
       if (/^tt\d+$/.test(imdb)) {
         found = { imdb, type: kind === 'tv' ? 'series' : 'movie', title: r.title || r.name || title, year: ry, poster: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : null };

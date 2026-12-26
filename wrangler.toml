@@ -111,7 +111,7 @@ ENRICH_PER_RUN = "100"
 # CLAUDE.md / AGENTS.md. Una variable vieja (p. ej. NETMIRROR_ENABLED = "0") sigue funcionando y manda.
 #   - nasriplay: 21-11, nsrplay.space caída para todos (error 1016); el usuario pidió apagarla.
 #   - animeav1: 02-12, su servidor de video responde 403 a los trozos pedidos por la app, también desde la casa.
-FUENTES_APAGADAS = "nasriplay,animeav1"
+FUENTES_APAGADAS = "nasriplay,animeav1,mubiplex"
 # Fuentes pausadas solo en un título ("fuente:tt…", separadas por coma).
 FUENTES_PAUSADAS_EN = ""
 # Títulos sacados de la API por un rato (las apps no los muestran en Continuar viendo, pero los recuerdan). 14-12: Dexter

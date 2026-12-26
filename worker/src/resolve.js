@@ -6,11 +6,12 @@
 // todos los equipos (kv, 90 días; los no encontrados 1 día). Consumo: por título nuevo 2 subpeticiones a TMDB (3–4 si
 // el nombre no calza a la primera: nombre principal, otro idioma) y
 // 1 escritura; los ya conocidos, 0 (memoria) o 1 lectura de D1.
-import { tmdbGet } from './catalog.js';
+import { tmdbGet, tmdbTry } from './catalog.js';
 
 const MAX_ITEMS = 12;
 const OK_MS = 90 * 24 * 3600 * 1000;
 const MISS_MS = 24 * 3600 * 1000;
+const MISS_FROM = 1798316780558 + MISS_MS; // 26-12
 
 const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 // El nombre de archivo de la imagen (sin tamaño ni extensión): «WGyAyBPncfuu8MZhLY9RtfZPM0»
@@ -44,9 +45,11 @@ async function resolveOne(c, it, budget) {
   // 4 (16-12): con la 2.ª búsqueda en el otro idioma y sin filtro de año (los «no encontrados» de antes se vuelven a mirar)
   const key = `resolve4:${en ? 'en:' : ''}${type}:${norm(name)}:${year}`;
   const hit = await c.cache.get(key).catch(() => null);
-  if (hit) return hit.value;
+  // 26-12: los «no encontrados» de antes de este arreglo podían ser una falla de TMDB: se vuelven a preguntar
+  if (hit && (hit.value || hit.fresh > MISS_FROM)) return hit.value;
   // Cada pedido a TMDB cuenta para el tope de 50 subpeticiones de la petición (hasta 12 títulos juntos)
-  const tmdb = async (path, params) => { budget.left--; return tmdbGet(c, path, params); };
+  let failed = false; // TMDB no respondió a algo: el «no está» no se guarda
+  const tmdb = async (path, params) => { budget.left--; const x = await tmdbTry(c, path, params); if (!x.ok && x.status !== 404) failed = true; return x.data; };
   const params = { query: name, language: en ? 'en-US' : c.cfg.tmdbLang, include_adult: 'false' };
   if (year && given) params[given === 'series' ? 'first_air_date_year' : 'year'] = year;
   const path = given ? `/search/${given === 'series' ? 'tv' : 'movie'}` : '/search/multi';
@@ -113,7 +116,7 @@ async function resolveOne(c, it, budget) {
   } else if (!first) {
     return null; // TMDB no respondió: no se guarda como «no encontrado» (se vuelve a preguntar la próxima vez)
   }
-  c.ctx.waitUntil(c.cache.set(key, out, out ? OK_MS : MISS_MS).catch(() => {}));
+  if (out || !failed) c.ctx.waitUntil(c.cache.set(key, out, out ? OK_MS : MISS_MS).catch(() => {}));
   return out;
 }
 

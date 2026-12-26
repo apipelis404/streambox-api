@@ -16,7 +16,7 @@ import { healthStatus, reportHealth, suspendedIds } from './srchealth.js';
 import { resolveItems, epgArt } from './resolve.js';
 import { nuveCatalogStep, nuveCatalogStatus } from './nuvecat.js';
 import { netmirrorCatStep, netmirrorCatStatus, netmirrorCatDue } from './netmirrorcat.js';
-import { isVideoapiCatalog, isVideoapiId, videoapiDown, videoapiHealthStep, videoapiInternal, videoapiSearch, videoapiStatus } from './videoapi.js';
+import { isVideoapiCatalog, isVideoapiId, videoapiDown, videoapiFixDue, videoapiHealthStep, videoapiInternal, videoapiSearch, videoapiStatus } from './videoapi.js';
 import { normalize } from './text.js';
 import { mediaPath, proxyMedia } from './media.js';
 import { netmirrorReport, netmirrorStatus, netmirrorStep } from './netmirror.js';
@@ -1018,6 +1018,12 @@ export default {
       const ac = await c.env.SELF.fetch('https://self/v1/internal/allcalidad', { method: 'POST', headers: { 'x-internal-key': env.INTERNAL_KEY } })
         .then((r) => r.json()).catch((err) => ({ error: err.message }));
       console.log('[allcalidad]', JSON.stringify(ac));
+    }
+    // videoapi.la (26-12): los títulos que quedaron con su id propio aunque sí tienen IMDb (una sola pasada; después 1 lectura)
+    if (c.env.SELF && env.INTERNAL_KEY && (await videoapiFixDue(c).catch(() => false))) {
+      const vf = await c.env.SELF.fetch('https://self/v1/internal/videoapi', { method: 'POST', headers: { 'x-internal-key': env.INTERNAL_KEY, 'content-type': 'application/json' }, body: JSON.stringify({ op: 'fix' }) })
+        .then((r) => r.json()).catch((err) => ({ error: err.message }));
+      console.log('[videoapi ids]', JSON.stringify(vf));
     }
     // AnimeAV1 (02-12): suma al catálogo los animes de su índice que falten (de a 8 por vuelta; 1 lectura si no hay nada)
     if (c.env.SELF && env.INTERNAL_KEY && (await animeav1Due(c).catch(() => false))) {

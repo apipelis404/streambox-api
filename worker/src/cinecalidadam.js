@@ -188,11 +188,12 @@ export function cinecalidadAmWarm(c, type, id) {
 }
 
 // ---------- Verificación (verify.js): 1 lo tiene en latino, 0 no, null no se supo ----------
-export async function cinecalidadAmCheck(c, type, id) {
+export async function cinecalidadAmCheck(c, type, id, why = []) {
   if (!c.cfg.cinecalidadAmEnabled) return 0;
   try {
     return (await codesOf(c, type, type === 'series' ? `${id}:1:1` : id)).length ? 1 : 0;
-  } catch {
+  } catch (err) {
+    why.push(`cinecalidadam: ${String(err?.message || err).slice(0, 60)}`);
     return null;
   }
 }

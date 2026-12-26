@@ -339,7 +339,7 @@ async function checkOne(c, pools, item, checkMs = CHECK_MS, why = []) {
   if (e69 === 1) return why.push('embed69: SÍ'), 1;
   if (e69 === null) why.push('embed69: no se sabe');
   // CineCalidad.am (15-12): como AllCalidad (Vimeos latino, sin «procesando»). Solo si nadie más
-  const cca = off('cinecalidadam') ? 0 : await cinecalidadAmCheck(c, type, id).catch(() => null);
+  const cca = off('cinecalidadam') ? 0 : await cinecalidadAmCheck(c, type, id, why).catch(() => null);
   if (cca === 1) return why.push('cinecalidadam: SÍ'), 1;
   if (cca === null) why.push('cinecalidadam: no se sabe');
   const nm = off('netmirror') ? 0 : await netmirrorCheck(c, type, id);
@@ -458,6 +458,7 @@ export async function verifyStep(c) {
   const unsure = [];
   const done = await verifyMany(c, results, { batch: STEP_BATCH, unsure });
   const causes = {};
+  // Las líneas «SÍ» y las listas normales no explican nada: solo lo que no se supo
   for (const x of unsure) causes[String(x).slice(0, 70)] = (causes[String(x).slice(0, 70)] || 0) + 1;
   const n = (v) => [...done.values()].filter((x) => x === v).length;
   return { revisados: results.length, funcionan: n(1), sinEnlaces: n(0), sinRespuesta: n(null), ...(unsure.length ? { porQue: causes } : {}) };

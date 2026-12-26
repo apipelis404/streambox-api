@@ -10,7 +10,7 @@
 // subpeticiones), dentro de una llamada del cron a sí mismo (su propio cupo de 50). D1: los títulos nuevos (1 fila +
 // búsqueda) y 1 escritura por título que pasa a reproducible; el avance, 1 escritura por vuelta. Sin nada pendiente
 // (catálogo al día), 1 lectura. Se apaga con «netmirror-catalogo» en FUENTES_APAGADAS (o NETMIRROR_CATALOG = "0").
-import { addTitles, tmdbGet } from './catalog.js';
+import { addTitles, tmdbTry } from './catalog.js';
 import { trust } from './verify.js';
 
 const KEY = 'netmirrorcat';
@@ -37,7 +37,7 @@ export async function netmirrorCatDue(c) {
   // terminó o si ya pasó un día desde que se completó (toca refrescar novedades)
   const st = (await c.cache.get(KEY).catch(() => null))?.value || {};
   const cur = st.cur || {};
-  const complete = combos().every((x) => cur[slotKey(x)]?.done);
+  const complete = st.v === 2 && combos().every((x) => cur[slotKey(x)]?.done);
   return !complete || Date.now() - (st.doneAt || 0) >= DAY;
 }
 
@@ -47,6 +47,10 @@ export async function netmirrorCatStep(c) {
   const st = (await c.cache.get(KEY).catch(() => null))?.value || {};
   st.cur = st.cur || {};
   const all = combos();
+  // 26-12: una sola página de TMDB que fallaba daba el recorrido por TERMINADO, y un título cuyo IMDb no llegaba se
+  // saltaba para siempre (en la muestra de NetMirror faltaba ~1 de cada 4 con español, casi todos series). Se recorre
+  // entero una vez más; lo que ya está no se escribe
+  if (st.v !== 2) { st.v = 2; st.doneAt = 0; all.forEach((x) => { st.cur[slotKey(x)] = { page: 1, done: false }; }); }
   const complete = all.every((x) => st.cur[slotKey(x)]?.done);
   // Catálogo completo: una vez al día se recorren solo las primeras páginas de cada combo (las novedades)
   if (complete && Date.now() - (st.doneAt || 0) < DAY) return { skipped: 'al día' };
@@ -62,20 +66,29 @@ export async function netmirrorCatStep(c) {
   const slot = st.cur[slotKey(pick)] || (st.cur[slotKey(pick)] = { page: 1, done: false });
   const out = { ott: pick.ott, type: pick.type, page: slot.page, titles: 0 };
   try {
-    const disc = await tmdbGet(c, `/discover/${pick.disc}`, {
+    // En el repaso diario, las 2 primeras páginas son lo popular y las otras 3 lo más NUEVO (lo recién llegado casi nunca
+    // es popular todavía)
+    const recent = slot.refresh && slot.page > 2;
+    const date = pick.type === 'movie' ? 'primary_release_date' : 'first_air_date';
+    const got = await tmdbTry(c, `/discover/${pick.disc}`, {
       watch_region: REGION,
       with_watch_providers: pick.provider,
       with_watch_monetization_types: 'flatrate',
       language: c.cfg.tmdbLang,
-      sort_by: 'popularity.desc',
+      sort_by: recent ? `${date}.desc` : 'popularity.desc',
+      ...(recent ? { [`${date}.lte`]: new Date().toISOString().slice(0, 10) } : {}),
       include_adult: 'false',
-      page: slot.page,
+      page: recent ? slot.page - 2 : slot.page,
     });
+    if (!got.ok) throw new Error(`TMDB HTTP ${got.status}`); // la misma página en la próxima vuelta
+    const disc = got.data;
     const results = (disc?.results || []).slice(0, PER_RUN);
     const items = [];
+    let missed = 0;
     for (const r of results) {
-      const ext = await tmdbGet(c, `/${pick.disc}/${r.id}/external_ids`, {});
-      const imdb = ext?.imdb_id;
+      const ext = await tmdbTry(c, `/${pick.disc}/${r.id}/external_ids`, {});
+      if (!ext.ok && ext.status !== 404) missed++;
+      const imdb = ext.data?.imdb_id;
       if (!/^tt\d+$/.test(imdb || '')) continue;
       const name = r.title || r.name || '';
       if (!name) continue;
@@ -89,8 +102,11 @@ export async function netmirrorCatStep(c) {
       });
     }
     if (items.length) { await addTitles(c, items); await trust(c, items); out.titles = items.length; }
+    // Algún título sin respuesta: la página se repite una vez
+    if (missed && !slot.again) { slot.again = true; out.missed = missed; st.at = Date.now(); await c.cache.set(KEY, st, 365 * DAY); return out; }
+    delete slot.again;
     const totalPages = Math.min(disc?.total_pages || 1, MAX_PAGES);
-    if (!results.length || slot.page >= totalPages || (slot.refresh && slot.page >= 3)) slot.done = true;
+    if (!results.length || slot.page >= totalPages || (slot.refresh && slot.page >= 5)) slot.done = true;
     else slot.page += 1;
     if (all.every((x) => st.cur[slotKey(x)]?.done)) { st.doneAt = Date.now(); out.finished = true; }
   } catch (err) {
@@ -109,6 +125,7 @@ export async function netmirrorCatStatus(c) {
   return {
     combos: combos().length,
     done,
+    full: st.v === 2, // el recorrido entero del 26-12 (sin los cortes de antes)
     pages: Object.fromEntries(Object.entries(cur).map(([k, v]) => [k, v.page || 0])),
     doneAt: st.doneAt ? new Date(st.doneAt).toISOString() : null,
   };
