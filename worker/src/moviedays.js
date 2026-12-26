@@ -59,9 +59,33 @@ export async function moviedaysAdmin(c, body) {
     keyMemo = { at: 0, key: null };
     return { status: 200, body: { ok: true, saved: false } };
   }
-  if (action === 'status') return { status: 200, body: { ok: true, saved: Boolean(await apiKey(c)) } };
+  // { action: "status", check: true, type, tmdb[, season, episode] }: qué responde su API para ese título, sin guardar nada
+  // y sin mostrar la clave ni los enlaces (26-12: sus errores no se veían en ninguna parte). 1 subpetición
+  if (action === 'status') {
+    const key = await apiKey(c);
+    const out = { ok: true, saved: Boolean(key), lastError };
+    if (!body.check || !key) return { status: 200, body: out };
+    try {
+      const r = await get(shareUrl(key, body.type === 'series' ? 'series' : 'movie', Number(body.tmdb) || 808, Number(body.season) || 1, Number(body.episode) || 1), { Accept: 'application/json' });
+      const d = await r.json().catch(() => null);
+      out.http = r.status;
+      out.error = d?.error ? String(d.error).slice(0, 160) : null;
+      out.embeds = (d?.embeds || []).slice(0, 20).map((e) => ({ lang: e.lang || null, name: e.name || null, quality: e.quality || null, host: /^https?:\/\/([^/]+)/.exec(e.embed_url || '')?.[1] || null }));
+    } catch (err) {
+      out.error = String(err?.message || err).slice(0, 160);
+    }
+    return { status: 200, body: out };
+  }
   return { status: 400, body: { ok: false, error: 'acción desconocida' } };
 }
+
+let lastError = null; // la última falla de su API (se ve en /v1/status)
+const shareUrl = (key, type, tmdb, season, episode) => {
+  const q = new URLSearchParams({ tmdb: String(tmdb), type: type === 'series' ? 'serie' : 'pelicula' });
+  if (type === 'series') q.set('se', String(season)), q.set('ep', String(episode));
+  q.set('key', key);
+  return `https://moviedays.lat/api/share.php?${q}`;
+};
 
 async function get(url, headers = {}, ms = 6000) {
   const r = await fetch(url, { headers: { 'User-Agent': UA, ...headers }, signal: AbortSignal.timeout(ms) });
@@ -79,10 +103,8 @@ async function embedsOf(c, type, tmdb, season, episode) {
   }
   const ck = `md:emb:${type}:${tmdb}${type === 'series' ? `:${season}:${episode}` : ''}`;
   const v = await c.cache.swr(ck, MD_LIST_MS, async () => {
-    const q = new URLSearchParams({ tmdb: String(tmdb), type: type === 'series' ? 'serie' : 'pelicula' });
-    if (type === 'series') q.set('se', String(season)), q.set('ep', String(episode));
-    q.set('key', key);
-    const r = await get(`https://moviedays.lat/api/share.php?${q}`, { Accept: 'application/json' });
+    const r = await get(shareUrl(key, type, tmdb, season, episode), { Accept: 'application/json' }).catch((err) => { lastError = String(err?.message || err).slice(0, 160); throw err; });
+    lastError = r.ok || r.status === 404 ? null : `MovieDays HTTP ${r.status}`;
     if (r.status === 429) { restUntil = Date.now() + 15 * 60000; throw new Error('MovieDays HTTP 429 (límite)'); }
     if (r.status === 401 || r.status === 403) throw new Error(`MovieDays HTTP ${r.status} (clave)`);
     if (r.status === 404) return { embeds: [] };
@@ -203,7 +225,7 @@ export async function moviedaysStatus(c) {
       paused: false,
       pausedForSeconds: 0,
       available: on && Boolean(key),
-      lastError: !on ? 'apagada (MOVIEDAYS_ENABLED)' : key ? null : 'sin clave (POST /v1/moviedays)',
+      lastError: !on ? 'apagada (MOVIEDAYS_ENABLED)' : key ? lastError : 'sin clave (POST /v1/moviedays)',
     }],
   };
 }

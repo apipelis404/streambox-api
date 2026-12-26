@@ -707,7 +707,7 @@ export async function autoPlay(c, type, id, { codecs, maxq, kbps, uhd, web, ext,
     // ítem con el nombre «AllCalidad» gana al guardado del mismo video (el guardado queda de respaldo si AllCalidad cae,
     // REGLA 6). Así el usuario ve «AllCalidad» en la lista de fuentes y no «Vimeos guardado» (12-12)
     const acItems = (acPromise ? await timed('allcalidad', acPromise) : []).filter((s) => !disabled?.has(s.pool.id)
-      && !lmOnline.some((l) => l.stream.url === s.stream.url));
+      && !lmOnline.some((l) => l.stream.url === s.stream.url) && !(s.subbed && lmItems.some((l) => l.stream.url === s.stream.url)));
     // El mismo Vimeos que ya trae AllCalidad o LaMovie no se repite con el nombre CineCalidad.am
     const camItems = (camPromise ? await timed('cinecalidadam', camPromise) : []).filter((s) => !disabled?.has(s.pool.id)
       && !lmOnline.some((l) => l.stream.url === s.stream.url) && !acItems.some((a) => a.stream.url === s.stream.url));

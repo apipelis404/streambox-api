@@ -80,6 +80,18 @@ export function latinoCodes(data) {
   return out.slice(0, 3);
 }
 
+// Anime en japonés con subtítulos latinos (26-12: ~1 de cada 3 animes de AllCalidad viene SOLO así y se descartaba): va
+// al final del play como «AllCalidad (japonés)», igual que en LaMovie; nunca le gana a una opción en latino
+const JA_SUB = /japon[eé]s\s*-?\s*subt[ií]tulos?\s*latino/i;
+export function jaCodes(data) {
+  const out = [];
+  for (const it of data || []) {
+    const code = JA_SUB.test(String(it?.lang || '')) ? VIMEOS.exec(String(it?.url || ''))?.[1] : null;
+    if (code && !out.includes(code)) out.push(code);
+  }
+  return out.slice(0, 2);
+}
+
 // El buscador de AllCalidad solo entiende hasta 3 palabras: con 4 o más devuelve TODO el catálogo (comprobado 12-12:
 // «una chihuahua de» encuentra, «una chihuahua de b» no). Y entrega 9 por página sin poder pedir más. Así que un nombre
 // largo se busca por sus ventanas de 3 palabras seguidas, primero la más distintiva (la de más letras); pickPost
@@ -113,6 +125,8 @@ export function searchTerms(names) {
 
 // El _id del post (película o serie) en AllCalidad, o null. Guardado para siempre; «no está» 2 días. Si alguna
 // búsqueda falló (red), no se guarda el «no está»: se reintenta en el próximo play
+const MAX_TOTAL = 60;
+const MAX_MORE = 4; // páginas de más por título como mucho (una vez: el resultado queda guardado)
 async function postOf(c, type, titleId) {
   const k = `allcal:p3:${type}:${titleId}`;
   const saved = await c.cache.get(k).catch(() => null);
@@ -123,11 +137,21 @@ async function postOf(c, type, titleId) {
   // Todas las búsquedas (tipos × trozos del nombre) a la vez: en series antes eran hasta 4 seguidas (series y luego
   // animes) y la 1.ª reproducción no alcanzaba el tope de 1 s. Gana la 1.ª que calza en orden de prioridad (12-12)
   let failed = false;
-  const run = (qs) => Promise.all(TYPES[type].flatMap((pt) => qs.map((q) => api(c, `search?query=${encodeURIComponent(q)}&post_type=${pt}`)
-    .then((data) => pickPost(data, type, t)?._id || null)
-    .catch(() => { failed = true; return null; })))).then((r) => r.find(Boolean) || null);
+  const more = []; // búsquedas con más páginas (26-12: el buscador da de a 9 y «El Origen» sale en la 2.ª)
+  const search = (q, pt, page) => api(c, `search?query=${encodeURIComponent(q)}&post_type=${pt}${page > 1 ? `&page=${page}` : ''}`)
+    .then((data) => {
+      const hit = pickPost(data, type, t)?._id || null;
+      const pg = data?.pagination;
+      // Más de MAX_TOTAL resultados es «todo el catálogo» (así responde a lo que no entiende): no se recorre
+      if (!hit && page === 1 && pg?.last_page > 1 && pg.total <= MAX_TOTAL) for (let n = 2; n <= pg.last_page; n++) more.push([q, pt, n]);
+      return hit;
+    })
+    .catch(() => { failed = true; return null; });
+  const all = (list) => Promise.all(list.map((a) => search(...a))).then((r) => r.find(Boolean) || null);
+  const run = (qs) => all(TYPES[type].flatMap((pt) => qs.map((q) => [q, pt, 1])));
   let id = await run(queries.phrases);
   if (!id && queries.word) id = await run([queries.word]);
+  if (!id && more.length) id = await all(more.slice(0, MAX_MORE));
   if (id || !failed) await c.cache.set(k, { id }, id ? KEEP : MISS, id ? KEEP : MISS).catch(() => {});
   return id;
 }
@@ -186,32 +210,41 @@ const PROCESSING = 3 * 3600000;
 // 12-12 (el usuario: Futurama «Robots y abejas» era otro capítulo): AllCalidad numera los capítulos como TMDB, que a
 // veces no es como la API (epmap.js). Se le pide el capítulo con la numeración de TMDB y la clave guardada va con esa
 // numeración (lo guardado antes ya era «lo de AllCalidad en ese número»: sirve igual). Sin equivalente seguro: nada
+// Devuelve { codes: latinos, ja: japonés con subtítulos (solo si no hay latino) }
+const NONE = { codes: [], ja: [] };
 async function allcalidadCodes(c, type, id) {
   const sid = type === 'series' ? await tmdbEpisodeId(c, id) : id;
-  if (!sid) return [];
+  if (!sid) return NONE;
   const k = `allcal:c4:${type}:${sid}`;
   const saved = await c.cache.get(k).catch(() => null);
-  if (saved && (saved.value?.codes?.length || Date.now() < saved.fresh)) return saved.value?.codes || [];
+  const sv = saved?.value;
+  if (saved && (sv?.codes?.length || Date.now() < saved.fresh)) return { codes: sv?.codes || [], ja: sv?.ja || [] };
   const [titleId, season, episode] = sid.split(':');
   const post = await postOf(c, type, titleId);
   const put = (v, ms) => c.cache.set(k, v, ms, ms).catch(() => {});
-  if (!post) { await put({ codes: [] }, MISS); return []; }
+  if (!post) { await put({ codes: [] }, MISS); return NONE; }
   const pid = type === 'series' ? await episodeId(c, post, season, episode) : post;
-  if (!pid) { await put({ codes: [] }, MISS); return []; }
+  if (!pid) { await put({ codes: [] }, MISS); return NONE; }
   let all;
-  try { all = latinoCodes(await api(c, `player?post_id=${pid}`)); } catch { return []; }
-  if (!all.length) { await put({ codes: [] }, DAY); return []; }
+  let ja = false;
+  try {
+    const player = await api(c, `player?post_id=${pid}`);
+    all = latinoCodes(player);
+    if (!all.length) { all = jaCodes(player); ja = all.length > 0; }
+  } catch { return NONE; }
+  if (!all.length) { await put({ codes: [] }, DAY); return NONE; }
   const state = await Promise.all(all.map((code) => vimeosReady(code)));
   // Un código que se procesa tampoco debe salir como «Vimeos guardado» (lo guardó una versión anterior): se quita y
   // vuelve a guardarse solo cuando AllCalidad lo vea listo. 0–1 escritura (reportEmbeds no escribe si no cambia nada)
   const busy = all.filter((_, i) => state[i] === false);
-  if (busy.length) await reportEmbeds(c, type, id, { dead: busy.map((code) => ({ h: 'vimeos', c: code })) }).catch(() => {});
+  if (busy.length && !ja) await reportEmbeds(c, type, id, { dead: busy.map((code) => ({ h: 'vimeos', c: code })) }).catch(() => {});
   // null = no se supo (Vimeos no respondió): se ofrece igual, como antes; la app lo prueba y pasa sola si no carga
-  const codes = all.filter((_, i) => state[i] !== false);
-  if (!codes.length) { await put({ codes: [], processing: true }, PROCESSING); return []; }
-  // Si alguno no se supo, se vuelve a mirar en 3 h; si todos están listos, para siempre
-  await put({ codes }, state.some((s) => s === null) ? PROCESSING : KEEP);
-  return codes;
+  const ok = all.filter((_, i) => state[i] !== false);
+  if (!ok.length) { await put({ codes: [], processing: true }, PROCESSING); return NONE; }
+  const out = ja ? { codes: [], ja: ok } : { codes: ok, ja: [] };
+  // Si alguno no se supo, se vuelve a mirar en 3 h; si están listos, para siempre. Solo japonés: 7 días (puede salir el latino)
+  await put(ja ? { ...out, ja: ok } : { codes: ok }, state.some((s) => s === null) ? PROCESSING : ja ? 7 * DAY : KEEP);
+  return out;
 }
 
 // ---------- Catálogo (cron): recorre el listado de AllCalidad y agrega los títulos latinos que falten ----------
@@ -329,9 +362,13 @@ export async function allcalidadCandidates(c, type, id, { priority, hs }) {
   // 12-12: en un capítulo renumerado sus videos (los mismos de videoapi.la en Vimeos) son de otro capítulo (epmap.js)
   if (type === 'series' && (await renumbered(c, id))) return [];
   try {
-    const codes = await allcalidadCodes(c, type, id);
-    if (!codes.length) return [];
+    const { codes, ja } = await allcalidadCodes(c, type, id);
+    if (!codes.length && !ja.length) return [];
     lastOk = new Date().toISOString();
+    if (!codes.length) {
+      return ja.map((code) => hosterItem('vimeos', code, priority, 'AllCalidad (japonés)')).filter(Boolean)
+        .map((it) => ({ ...it, subbed: true, lmSub: true, info: { ...it.info, languages: ['ja'] }, pool: { ...it.pool, id: 'allcalidad.ja' }, accountId: 'allcalidad.ja', noSave: true }));
+    }
     // REGLA 6: los códigos quedan guardados en el título (reportEmbeds no escribe si ya estaban)
     c.ctx.waitUntil(reportEmbeds(c, type, id, { found: codes.map((code) => ({ h: 'vimeos', c: code })) }).catch(() => {}));
     return codes
@@ -360,8 +397,8 @@ export function allcalidadWarm(c, type, id) {
 export async function allcalidadCheck(c, type, id) {
   if (!c.cfg.allcalidadEnabled) return 0;
   try {
-    const codes = await allcalidadCodes(c, type, type === 'series' ? `${id}:1:1` : id);
-    return codes.length ? 1 : 0;
+    const { codes, ja } = await allcalidadCodes(c, type, type === 'series' ? `${id}:1:1` : id);
+    return codes.length || ja.length ? 1 : 0;
   } catch {
     return null;
   }

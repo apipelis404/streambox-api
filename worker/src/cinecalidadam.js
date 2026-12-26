@@ -49,26 +49,29 @@ async function page(c, path) {
 /** Las tarjetas del buscador: { url, title, year, poster } (poster = nombre del archivo de TMDB sin extensión). */
 export function parseCards(html) {
   const out = [];
-  const re = /<article id="post-\d+" class="item (movies|tvshows)[^"]*"[^>]*>([\s\S]*?)<\/article>/g;
+  const re = /<article id="post-\d+" class="item (?:movies|tvshows)[^"]*"[^>]*>([\s\S]*?)<\/article>/g;
   for (let m; (m = re.exec(html || ''));) {
-    const b = m[2];
+    const b = m[1]; // la clase dice «movies» también en las series: manda la dirección (26-12)
     const url = /href="(https?:\/\/[^"]*\/ver-(?:pelicula|serie)\/[^"]+)"/.exec(b)?.[1];
     if (!url) continue;
     const title = /<div class="in_title">([^<]+)<\/div>/.exec(b)?.[1] || /alt="([^"]+)"/.exec(b)?.[1] || '';
     const year = Number(/<p>((?:19|20)\d\d)<\/p>/.exec(b)?.[1]) || null;
     const poster = /image\.tmdb\.org\/t\/p\/\w+\/+([A-Za-z0-9_-]+)\.\w+/.exec(b)?.[1] || null;
-    out.push({ kind: m[1], url, title, year, poster });
+    out.push({ kind: /\/ver-serie\//.test(url) ? 'tvshows' : 'movies', url, title, year, poster });
   }
   return out;
 }
 
 /** La tarjeta que es esta película: la misma carátula de TMDB, o el mismo nombre y año ±1. */
-export function pickCard(cards, t) {
+export function pickCard(cards, t, kind = 'movies') {
   const names = [t.name, t.original].map(norm).filter(Boolean);
   const imgs = new Set(t.images || []);
-  const movies = cards.filter((x) => x.kind === 'movies');
+  const movies = cards.filter((x) => x.kind === kind);
+  const same = movies.filter((x) => names.includes(norm(x.title)));
   return movies.find((x) => x.poster && imgs.has(x.poster))
-    || movies.find((x) => names.includes(norm(x.title)) && (!t.year || !x.year || Math.abs(x.year - t.year) <= 1))
+    || same.find((x) => t.year && x.year && Math.abs(x.year - t.year) <= 1)
+    // Sin año que comparar: en una serie solo si es la única con ese nombre (las hay con versiones de otro año)
+    || (kind === 'movies' || same.length === 1 ? same.find((x) => !t.year || !x.year) : null)
     || null;
 }
 
@@ -84,18 +87,38 @@ export function latinoCodes(html) {
   return out.slice(0, 3);
 }
 
-// La ficha de la película en el sitio (slug), o null. Guardada para siempre; «no está» 2 días; una falla de red no se guarda
-async function moviePath(c, id) {
+/** Los capítulos de la página de una serie: { 't:e': '<slug>' } (numeración de TMDB). */
+export function episodeSlugs(html) {
+  const out = {};
+  for (const m of String(html || '').matchAll(/<div class="numerando">S(\d+)-E(\d+)<\/div>\s*<div class="episodiotitle">\s*<a href="[^"]*\/ver-el-episodio\/([^"\/]+)\/?"/g)) {
+    out[`${Number(m[1])}:${Number(m[2])}`] ||= m[3];
+  }
+  return out;
+}
+
+// La ruta de un capítulo. 26-12: la dirección «tmdb-<id>-s1-e1» la tienen solo algunas series; las demás (Breaking Bad,
+// Juego de tronos, Stranger Things…) usan nombres propios («juego-de-tronos-1x1») y salían como «no está». Ahora se busca
+// la serie en el sitio y su página trae TODOS los capítulos con su dirección (guardada 1 día). Si no se encuentra, la de TMDB
+async function episodePath(c, titleId, season, episode, tmdb) {
+  const serie = await titlePath(c, 'series', titleId);
+  if (!serie) return `/ver-el-episodio/tmdb-${tmdb}-s${season}-e${episode}/`;
+  const eps = await c.cache.swr(`ccam:e1:${titleId}`, DAY, async () => episodeSlugs(await page(c, serie)), 30 * DAY);
+  const slug = eps?.[`${season}:${episode}`];
+  return slug ? `/ver-el-episodio/${slug}/` : null;
+}
+
+// La ficha de la película o serie en el sitio (slug), o null. Guardada para siempre; «no está» 2 días; una falla de red no se guarda
+async function titlePath(c, type, id) {
   const k = `ccam:p1:${id}`;
   const saved = await c.cache.get(k).catch(() => null);
   if (saved && (saved.value?.path || Date.now() < saved.fresh)) return saved.value?.path || null;
-  const t = await tmdbInfo(c, 'movie', id);
+  const t = await tmdbInfo(c, type, id);
   if (!t?.name) return null;
   let failed = false;
   let found = null;
   for (const q of [...new Set([t.name, t.original].filter(Boolean))].slice(0, 2)) {
     const html = await page(c, `/?s=${encodeURIComponent(q)}`).catch(() => { failed = true; return null; });
-    const card = pickCard(parseCards(html), t);
+    const card = pickCard(parseCards(html), t, type === 'series' ? 'tvshows' : 'movies');
     if (card) { found = new URL(card.url).pathname; break; }
   }
   if (found || !failed) await c.cache.set(k, { path: found }, found ? KEEP : MISS, found ? KEEP : MISS).catch(() => {});
@@ -107,20 +130,21 @@ async function moviePath(c, id) {
 async function codesOf(c, type, id) {
   let path;
   let key;
+  let find = () => titlePath(c, 'movie', id);
   if (type === 'series') {
     const parts = await tmdbParts(c, type, id);
     if (!parts) return [];
     const tmdb = await toTmdb(c, 'series', parts[0]);
     if (!tmdb) return [];
-    key = `ccam:c1:series:${parts.join(':')}`;
-    path = `/ver-el-episodio/tmdb-${tmdb}-s${Number(parts[1])}-e${Number(parts[2])}/`;
+    key = `ccam:c2:series:${parts.join(':')}`;
+    find = () => episodePath(c, parts[0], Number(parts[1]), Number(parts[2]), tmdb);
   } else {
     key = `ccam:c1:movie:${id}`;
   }
   const saved = await c.cache.get(key).catch(() => null);
   if (saved && (saved.value?.codes?.length || Date.now() < saved.fresh)) return saved.value?.codes || [];
   const put = (v, ms) => c.cache.set(key, v, ms, ms).catch(() => {});
-  if (!path) path = await moviePath(c, id);
+  path = await find();
   if (!path) { await put({ codes: [] }, MISS); return []; }
   const html = await page(c, path); // un error de red sube (no se guarda nada)
   if (html == null) { await put({ codes: [] }, MISS); return []; }
@@ -183,7 +207,8 @@ export async function cinecalidadAmProbe(c, type, id) {
       out.renumbered = await renumbered(c, id);
       if (parts) {
         out.tmdb = await toTmdb(c, 'series', parts[0]);
-        out.path = `/ver-el-episodio/tmdb-${out.tmdb}-s${Number(parts[1])}-e${Number(parts[2])}/`;
+        out.serie = await titlePath(c, 'series', parts[0]).catch((e) => `ERR ${e?.message}`);
+        out.path = await episodePath(c, parts[0], Number(parts[1]), Number(parts[2]), out.tmdb);
       }
     } else {
       out.tmdb = await tmdbInfo(c, 'movie', id).catch((e) => ({ error: String(e?.message || e) }));
