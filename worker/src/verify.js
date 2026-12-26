@@ -362,7 +362,7 @@ export async function verifyLocal(c, items, checkMs) {
   );
   await saveResults(c, results);
   // why: por qué no funcionó (diagnóstico)
-  return results.map(({ item, ok, why }) => ({ type: item.type, id: item.id, ok, ...(ok === 1 ? {} : { why: why.slice(0, 4) }) }));
+  return results.map(({ item, ok, why }) => ({ type: item.type, id: item.id, ok, ...(ok === 1 ? {} : { why: why.slice(0, 6) }) }));
 }
 
 // Verifica muchos a la vez repartiéndolos en llamadas a sí mismo (cada una con su cupo). Devuelve
@@ -370,7 +370,7 @@ export async function verifyLocal(c, items, checkMs) {
 //   batch: títulos por llamada (en la búsqueda, pocos: uno lento no atrasa a los demás).
 //   waitMs: responde con lo que haya terminado a ese tiempo (lo que se puede reproducir responde rápido; lo
 //   que tarda suele ser un servidor caído); lo demás sigue verificándose en segundo plano y queda guardado.
-export async function verifyMany(c, items, { batch = BATCH, waitMs = 0, checkMs = CHECK_MS } = {}) {
+export async function verifyMany(c, items, { batch = BATCH, waitMs = 0, checkMs = CHECK_MS, unsure = null } = {}) {
   const out = new Map();
   if (!items.length) return out;
   const chunks = [];
@@ -391,7 +391,10 @@ export async function verifyMany(c, items, { batch = BATCH, waitMs = 0, checkMs 
       return [];
     }
   };
-  const all = Promise.all(chunks.map((chunk, i) => run(chunk, i).then((list) => list.forEach((r) => out.set(keyOf(r), r.ok)))));
+  const all = Promise.all(chunks.map((chunk, i) => run(chunk, i).then((list) => list.forEach((r) => {
+    out.set(keyOf(r), r.ok);
+    if (r.ok === null && unsure) unsure.push(...(r.why || []));
+  }))));
   if (!waitMs) await all;
   else {
     c.ctx.waitUntil(all.catch(() => {}));
@@ -451,9 +454,13 @@ export async function verifyStep(c) {
     results.push(...t.map((r) => ({ ...r, trusted: true })));
   }
   if (!results.length) return { skipped: 'todo verificado' };
-  const done = await verifyMany(c, results, { batch: STEP_BATCH });
+  // unsure: por qué quedaron sin respuesta (26-12), para verlo en el registro sin adivinar
+  const unsure = [];
+  const done = await verifyMany(c, results, { batch: STEP_BATCH, unsure });
+  const causes = {};
+  for (const x of unsure) causes[String(x).slice(0, 70)] = (causes[String(x).slice(0, 70)] || 0) + 1;
   const n = (v) => [...done.values()].filter((x) => x === v).length;
-  return { revisados: results.length, funcionan: n(1), sinEnlaces: n(0), sinRespuesta: n(null) };
+  return { revisados: results.length, funcionan: n(1), sinEnlaces: n(0), sinRespuesta: n(null), ...(unsure.length ? { porQue: causes } : {}) };
 }
 
 // Diagnóstico (22-11): qué fuente dice «lo tengo» para UN título, en vivo y SIN guardar nada. Nunca le pide nada a Nuve+
