@@ -42,8 +42,12 @@ export const FANOUT = 25; // llamadas a sí mismo por invocación (Cloudflare pe
 // 26-12 (registro del cron: 14–16 de 24 «sin respuesta» en cada vuelta; los mismos títulos, de a uno, se confirmaban 15 de
 // 18): con todas las fuentes de hoy, 4 títulos pasaban las 50 consultas (subpeticiones y D1) que permite una llamada y las
 // últimas fallaban. En el cron van de a 2 por llamada: mismos 24 títulos por vuelta en 12 llamadas (antes 6 de a 4)
-const STEP_BATCH = 2;
-const STEP_CALLS = 12;
+// 26-12 (tarde): de a UNO. Con las series de CineCalidad.am y las páginas de más de AllCalidad, un título que nadie tiene
+// gasta ~30–40 de las 50 subpeticiones y de a 2 quedaban 5–11 de 24 «sin respuesta» («Too many subrequests»). 18 llamadas:
+// con las ~10 de las demás tareas del cron se queda bajo las 32 que permite Cloudflare. AL SUMAR UNA FUENTE A checkOne,
+// mirar `porQue` en el registro de [verificación]
+const STEP_BATCH = 1;
+const STEP_CALLS = 18;
 export const RECHECK_MS = 7 * 24 * 3600 * 1000; // cada cuánto se vuelve a verificar un título
 const RETRY_MS = 3600 * 1000; // "no se sabe": se reintenta en 1-2 h (al azar: no todos juntos)
 const NULL_DEGRADE_MS = 3 * 24 * 3600 * 1000; // 3 días de reintentos nulos → se oculta el título
